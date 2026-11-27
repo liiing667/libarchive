@@ -2839,6 +2839,44 @@ next_entry_seek(struct archive_read *a, struct iso9660 *iso9660,
 	return (ARCHIVE_OK);
 }
 
+/*
+ * Return true if the parent chain beginning at 'file' contains a cycle.
+ *
+ * Rock Ridge "CL"/"RE" relocation rewrites parent pointers, so a
+ * malformed image can make the chain cyclic.  Use Floyd's cycle
+ * detection to keep every subsequent parent-chain walk bounded.
+ */
+static int
+parent_chain_has_cycle(const struct file_info *file)
+{
+	const struct file_info *slow, *fast;
+
+	slow = fast = file;
+	while (fast != NULL && fast->parent != NULL) {
+		slow = slow->parent;
+		fast = fast->parent->parent;
+		if (slow == fast)
+			return (1);
+	}
+	return (0);
+}
+
+/*
+ * Return true if 'ancestor' is 'file' or one of its ancestors.
+ * The caller must ensure that the parent chain is not cyclic.
+ */
+static int
+parent_chain_contains(const struct file_info *file,
+    const struct file_info *ancestor)
+{
+	while (file != NULL) {
+		if (file == ancestor)
+			return (1);
+		file = file->parent;
+	}
+	return (0);
+}
+
 static int
 next_cache_entry(struct archive_read *a, struct iso9660 *iso9660,
     struct file_info **pfile)
@@ -2894,6 +2932,23 @@ next_cache_entry(struct archive_read *a, struct iso9660 *iso9660,
 				if (first_re == NULL)
 					first_re = re;
 				if (re->offset == file->cl_offset) {
+					/*
+					 * Reparenting 're' under
+					 * 'file->parent' must not close a
+					 * cycle.  Reject the image before
+					 * rewriting the pointer, otherwise
+					 * a later parent-chain walk can
+					 * spin forever.
+					 */
+					if (parent_chain_has_cycle(
+					    file->parent) ||
+					    parent_chain_contains(file->parent,
+					    re)) {
+						archive_set_error(&a->archive,
+						    ARCHIVE_ERRNO_MISC,
+						    "Invalid Rockridge CL");
+						goto fatal_rr;
+					}
 					re->parent->subdirs--;
 					re->parent = file->parent;
 					re->re = 0;
